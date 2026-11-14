@@ -1,0 +1,179 @@
+name: telecombda
+
+x-hadoop-common: &hadoop-common
+  env_file: ./config/hadoop.env
+  networks: [bigdata]
+  restart: unless-stopped
+
+x-spark-common: &spark-common
+  image: telecombda/spark:3.5.1
+  build: { context: ./docker/spark }
+  env_file: ./config/hadoop.env
+  environment:
+    SPARK_CONF_DIR: /opt/telecombda/config/spark
+    PYTHONPATH: /opt/telecombda
+    TELECOMBDA_BASE: hdfs://namenode:9000/data
+    KAFKA_BOOTSTRAP: kafka:29092
+  volumes:
+    - ./:/opt/telecombda          # votre code Windows monté en live dans les conteneurs
+  networks: [bigdata]
+  restart: unless-stopped
+
+services:
+  # ------------------------------------------------------------ HDFS
+  namenode:
+    <<: *hadoop-common
+    image: bde2020/hadoop-namenode:2.0.0-hadoop3.2.1-java8
+    container_name: namenode
+    hostname: namenode
+    ports: ["9870:9870", "9000:9000"]
+    environment: { CLUSTER_NAME: telecombda }
+    volumes:
+      - hadoop_namenode:/hadoop/dfs/name
+      - ./data:/data_local         # pont Windows -> conteneur pour "hdfs dfs -put"
+
+  datanode1:
+    <<: *hadoop-common
+    image: bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8
+    container_name: datanode1
+    hostname: datanode1
+    environment: { SERVICE_PRECONDITION: "namenode:9870" }
+    volumes: [hadoop_datanode1:/hadoop/dfs/data]
+
+  datanode2:
+    <<: *hadoop-common
+    image: bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8
+    container_name: datanode2
+    hostname: datanode2
+    environment: { SERVICE_PRECONDITION: "namenode:9870" }
+    volumes: [hadoop_datanode2:/hadoop/dfs/data]
+
+  # ------------------------------------------------------------ YARN
+  resourcemanager:
+    <<: *hadoop-common
+    image: bde2020/hadoop-resourcemanager:2.0.0-hadoop3.2.1-java8
+    container_name: resourcemanager
+    hostname: resourcemanager
+    ports: ["8088:8088"]
+    environment:
+      SERVICE_PRECONDITION: "namenode:9000 namenode:9870 datanode1:9864 datanode2:9864"
+
+  nodemanager:
+    <<: *hadoop-common
+    image: bde2020/hadoop-nodemanager:2.0.0-hadoop3.2.1-java8
+    container_name: nodemanager
+    hostname: nodemanager
+    environment:
+      SERVICE_PRECONDITION: "namenode:9000 namenode:9870 datanode1:9864 resourcemanager:8088"
+
+  # ------------------------------------------------------------ HIVE
+  hive-metastore-postgresql:
+    image: bde2020/hive-metastore-postgresql:2.3.0
+    container_name: hive-metastore-postgresql
+    volumes: [hive_metastore_db:/var/lib/postgresql/data]
+    networks: [bigdata]
+    restart: unless-stopped
+
+  hive-metastore:
+    <<: *hadoop-common
+    image: bde2020/hive:2.3.2-postgresql-metastore
+    container_name: hive-metastore
+    hostname: hive-metastore
+    command: /opt/hive/bin/hive --service metastore
+    ports: ["9083:9083"]
+    environment:
+      SERVICE_PRECONDITION: "namenode:9870 datanode1:9864 hive-metastore-postgresql:5432"
+
+  hive-server:
+    <<: *hadoop-common
+    image: bde2020/hive:2.3.2-postgresql-metastore
+    container_name: hive-server
+    hostname: hive-server
+    ports: ["10000:10000", "10002:10002"]
+    environment: { SERVICE_PRECONDITION: "hive-metastore:9083" }
+    volumes: ["./hive:/opt/telecombda/hive"]
+
+  # ------------------------------------------------------------ KAFKA
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.3      # = Kafka 3.5
+    container_name: zookeeper
+    environment: { ZOOKEEPER_CLIENT_PORT: 2181, ZOOKEEPER_TICK_TIME: 2000 }
+    networks: [bigdata]
+    restart: unless-stopped
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.3
+    container_name: kafka
+    hostname: kafka
+    depends_on: [zookeeper]
+    ports: ["9092:9092"]
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      # INTERNAL = entre conteneurs (kafka:29092) ; EXTERNAL = depuis Windows (localhost:9092)
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:29092,EXTERNAL://0.0.0.0:9092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,EXTERNAL://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_RETENTION_HOURS: 168              # persistance 7 jours (BF1)
+    volumes: [kafka_data:/var/lib/kafka/data]
+    networks: [bigdata]
+    restart: unless-stopped
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:v0.7.2
+    container_name: kafka-ui
+    depends_on: [kafka]
+    ports: ["8090:8080"]
+    environment:
+      KAFKA_CLUSTERS_0_NAME: telecombda
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+    networks: [bigdata]
+    restart: unless-stopped
+
+  # ------------------------------------------------------------ SPARK
+  spark-master:
+    <<: *spark-common
+    container_name: spark-master
+    hostname: spark-master
+    command: spark-class org.apache.spark.deploy.master.Master --host spark-master
+    ports: ["8080:8080", "7077:7077"]
+
+  spark-worker-1:
+    <<: *spark-common
+    container_name: spark-worker-1
+    hostname: spark-worker-1
+    depends_on: [spark-master]
+    command: spark-class org.apache.spark.deploy.worker.Worker --cores 2 --memory 2g spark://spark-master:7077
+    ports: ["8081:8081"]
+
+  spark-worker-2:
+    <<: *spark-common
+    container_name: spark-worker-2
+    hostname: spark-worker-2
+    depends_on: [spark-master]
+    command: spark-class org.apache.spark.deploy.worker.Worker --cores 2 --memory 2g --webui-port 8082 spark://spark-master:7077
+    ports: ["8082:8082"]
+
+  jupyter:
+    <<: *spark-common
+    container_name: jupyter
+    hostname: jupyter
+    command: >
+      jupyter lab --ip=0.0.0.0 --port=8888 --no-browser --allow-root
+      --ServerApp.token=telecombda --notebook-dir=/opt/telecombda
+    ports: ["8888:8888", "4040:4040"]
+
+networks:
+  bigdata: { name: bigdata }
+
+volumes:
+  hadoop_namenode:
+  hadoop_datanode1:
+  hadoop_datanode2:
+  hive_metastore_db:
+  kafka_data:
