@@ -1,0 +1,38 @@
+# Ajoute Airflow au cluster sans modifier docker-compose.yml (pas de conflit avec le travail de ton binôme).
+# Le fichier .env (COMPOSE_FILE) fait que "docker compose ..." charge automatiquement les deux fichiers.
+services:
+  airflow:
+    image: telecombda/airflow:2.9.3
+    build: { context: ./docker/airflow }
+    container_name: airflow
+    hostname: airflow
+    depends_on: [spark-master, kafka, hive-metastore]
+    env_file: ./config/hadoop.env
+    environment:
+      # --- même environnement que les conteneurs Spark ---
+      SPARK_CONF_DIR: /opt/telecombda/config/spark
+      PYTHONPATH: /opt/telecombda
+      TELECOMBDA_BASE: hdfs://namenode:9000/data
+      KAFKA_BOOTSTRAP: kafka:29092
+      SPARK_LOCAL_HOSTNAME: airflow          # les executors Spark joignent le driver par ce nom
+      # --- Airflow ---
+      AIRFLOW_HOME: /opt/airflow
+      AIRFLOW__CORE__DAGS_FOLDER: /opt/telecombda/dags
+      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+      AIRFLOW__CORE__EXECUTOR: SequentialExecutor      # 1 tâche à la fois : le cluster n'a que 4 coeurs
+      AIRFLOW__SCHEDULER__DAG_DIR_LIST_INTERVAL: "30"  # repère un nouveau DAG en 30 s (300 s par défaut)
+      AIRFLOW__WEBSERVER__SECRET_KEY: telecombda-secret
+    volumes:
+      - ./:/opt/telecombda
+      - airflow_home:/opt/airflow
+    ports: ["8085:8080"]
+    command: >
+      bash -c "airflow db migrate
+      && (airflow users create --username admin --password admin --firstname Admin --lastname TelecomBDA
+      --role Admin --email admin@telecombda.local || true)
+      && (airflow scheduler &) && exec airflow webserver"
+    networks: [bigdata]
+    restart: unless-stopped
+
+volumes:
+  airflow_home:
