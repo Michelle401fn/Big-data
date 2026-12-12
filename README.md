@@ -60,3 +60,14 @@ docker exec spark-master spark-submit /opt/telecombda/jobs/job_client_profile.py
 docker exec spark-master spark-submit /opt/telecombda/jobs/job_client_profile.py --synthetic
 ```
 Pour utiliser le vrai dataset : placer `WA_Fn-UseC_-Telco-Customer-Churn.csv` dans `./data/` (dossier ignoré par Git).
+
+## Streaming temps réel (Sprint 3)
+Détection de 4 anomalies réseau (surcharge, taux d'échec, pic DATA, appel trop long), alertes en moins de 5 s
+vers Kafka `network-alerts`, archivées dans la table Hive `telecom.realtime_alerts`.
+```powershell
+# Terminal 1 : détection (mode local + points de reprise sur disque local = faible latence)
+docker exec -it spark-master spark-submit --master "local[3]" --driver-memory 2g /opt/telecombda/jobs/job_stream_alerts.py --checkpoint-dir file:///tmp/stream_alerts
+# Terminal 2 : simulateur avec pannes
+docker exec -it spark-master python /opt/telecombda/simulator/cdr_simulator.py --anomalies --anomaly-every 30 --anomaly-duration 90 --duration 300
+```
+Latence mesurée : ~3 à 5 s en mode local, contre 5 à 55 s en mode cluster (points de reprise HDFS trop lents sous Docker/Windows).
