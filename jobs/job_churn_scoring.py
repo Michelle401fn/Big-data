@@ -1,24 +1,28 @@
 """
 job_churn_scoring : donne à chaque client actif un score de risque de résiliation (telecom.churn_predictions).
 
-SQUELETTE (Sprint 2). Le job est complet et rejouable, mais le vrai modèle MLlib n'existe qu'au Sprint 3 :
-  - si un modèle entraîné existe dans  /data/models/churn_model_v1  -> il est utilisé (model_version = "churn_model_v1")
-  - sinon -> un score à règles simples sert de remplaçant     (model_version = "rules-v0")
-Au Sprint 3, il suffira de sauvegarder le modèle à cet endroit : ni ce job ni les DAGs Airflow ne changent.
+Modèle utilisé :
+  - le modèle MLlib entraîné au Sprint 3 (notebooks/03_churn_training.ipynb), s'il existe dans /data/models/churn_model_v1
+    (model_version = "churn_model_v1") ; il reçoit les features CDR + le profil client (telecom.client_profile)
+  - sinon, ou si le profil est absent -> score à règles simples (model_version = "rules-v0")
+Ni ce job ni les DAGs Airflow ne changent quand on réentraîne : il suffit de réécrire le modèle à cet endroit.
 
 Étapes :
   1. calcule, pour chaque client actif, des "features" sur les 30 derniers jours (build_features) ;
-  2. applique le modèle (ou les règles) -> churn_probability entre 0 et 1 ;
+  2. joint le profil client, applique le modèle (ou les règles) -> churn_probability entre 0 et 1 ;
   3. écrit le résultat dans telecom.churn_predictions (une partition par date de scoring).
 
-Contrat avec le futur modèle (Sprint 3) : un PipelineModel Spark ML dont les colonnes d'entrée sont
-FEATURE_COLUMNS et qui produit une colonne "probability" (classe 1 = résiliation).
+Contrat avec le modèle (Sprint 3, notebooks/03_churn_training.ipynb) : un PipelineModel Spark ML qui produit une
+colonne "probability" (classe 1 = résiliation). Il attend les FEATURE_COLUMNS (CDR) ET le profil contractuel du client :
+le job joint donc telecom.client_profile avant d'appliquer le modèle. Le fichier JSON  <MODEL_PATH>_meta  (écrit par le
+notebook) donne les colonnes d'entrée et le seuil de décision, utilisé comme frontière FAIBLE / MOYEN.
 
 Lancement (par défaut : aujourd'hui) :
   spark-submit job_churn_scoring.py
   spark-submit job_churn_scoring.py --date 2026-11-22
 """
 import argparse
+import json
 import os
 import time
 from datetime import datetime, timezone
@@ -28,6 +32,8 @@ from pyspark.sql import SparkSession, functions as F
 BASE = os.getenv("TELECOMBDA_BASE", "hdfs://namenode:9000/data")
 OUT = f"{BASE}/processed/cdr_aggregated"
 MODEL_PATH = f"{BASE}/models/churn_model_v1"
+PROFILE_TABLE = "telecom.client_profile"
+PROFILE_EXCLUDED = {"caller_msisdn", "customer_id", "churn_label", "source"}   # jamais donnés au modèle
 
 WINDOW_DAYS = 30   # période observée pour décrire un client
 RECENT_DAYS = 7    # "activité récente" = les 7 derniers jours
@@ -122,22 +128,70 @@ def model_exists(spark, path):
     return p.getFileSystem(spark._jsc.hadoopConfiguration()).exists(p)
 
 
-def score(spark, features):
+def load_model_meta(spark, model_path=None):
+    """Métadonnées du modèle (dict) écrites par le notebook, ou None si absentes / illisibles."""
+    path = f"{model_path or MODEL_PATH}_meta"
+    if not model_exists(spark, path):
+        return None
+    try:
+        return json.loads(spark.read.text(path).first()[0])
+    except Exception as exc:  # métadonnées abîmées : le scoring continue avec les seuils par défaut
+        print(f">> Métadonnées illisibles ({path}) : {exc}")
+        return None
+
+
+def load_profile(spark):
+    """Profil contractuel des clients, ou None si la table n'existe pas encore."""
+    if not spark.catalog.tableExists(PROFILE_TABLE):
+        return None
+    return spark.table(PROFILE_TABLE)
+
+
+def attach_profile(features, profile, meta=None):
+    """Ajoute aux features CDR les colonnes de profil attendues par le modèle (jointure gauche, profil diffusé).
+
+    Un client sans profil garde des colonnes vides : le pipeline les gère (Imputer / StringIndexer 'keep').
+    """
+    if profile is None:
+        return features
+    if meta and meta.get("input_columns"):
+        wanted = [c for c in meta["input_columns"] if c not in FEATURE_COLUMNS]
+    else:
+        wanted = [c for c in profile.columns if c not in PROFILE_EXCLUDED]
+    cols = [c for c in wanted if c in profile.columns and c not in features.columns]
+    return features.join(F.broadcast(profile.select("caller_msisdn", *cols)), "caller_msisdn", "left")
+
+
+def score(spark, features, profile=None, meta=None):
     """Retourne (DataFrame avec churn_probability, nom de la version du modèle)."""
     if model_exists(spark, MODEL_PATH):
         from pyspark.ml import PipelineModel
         from pyspark.ml.functions import vector_to_array
         model = PipelineModel.load(MODEL_PATH)
-        scored = (model.transform(features)
+        if profile is None:
+            profile = load_profile(spark)
+        if profile is None:
+            print(f">> ATTENTION : {PROFILE_TABLE} absente : le modèle a besoin du profil -> score à règles (rules-v0)")
+            return rules_score(features)
+        inputs = attach_profile(features, profile, meta)
+        scored = (model.transform(inputs)
                   .withColumn("churn_probability", F.round(vector_to_array("probability")[1], 4)))
-        return scored, "churn_model_v1"
+        return scored, (meta or {}).get("model_version", "churn_model_v1")
     print(f">> Aucun modèle dans {MODEL_PATH} : score à règles (rules-v0) utilisé en attendant le Sprint 3")
     return rules_score(features)
 
 
-def finalize(scored, model_version, as_of):
+def medium_threshold(meta):
+    """Frontière FAIBLE / MOYEN : le seuil de décision du modèle s'il est connu (et < SEUIL_ELEVE), sinon SEUIL_MOYEN."""
+    t = (meta or {}).get("threshold")
+    if isinstance(t, (int, float)) and 0 < t < SEUIL_ELEVE:
+        return float(t)
+    return SEUIL_MOYEN
+
+
+def finalize(scored, model_version, as_of, seuil_moyen=SEUIL_MOYEN):
     level = (F.when(F.col("churn_probability") >= SEUIL_ELEVE, "ELEVE")
-             .when(F.col("churn_probability") >= SEUIL_MOYEN, "MOYEN")
+             .when(F.col("churn_probability") >= seuil_moyen, "MOYEN")
              .otherwise("FAIBLE"))
     return (scored.withColumn("risk_level", level)
             .withColumn("model_version", F.lit(model_version))
@@ -162,8 +216,11 @@ def main():
     cdr = spark.table("telecom.cdr_raw")
     print(f">> Scoring au {args.date} (clients actifs sur les {WINDOW_DAYS} derniers jours)")
     features = build_features(cdr, args.date)
-    scored, version = score(spark, features)
-    result = finalize(scored, version, args.date)
+    meta = load_model_meta(spark)
+    scored, version = score(spark, features, meta=meta)
+    seuil = medium_threshold(meta) if version != "rules-v0" else SEUIL_MOYEN
+    print(f">> Modèle : {version} | niveaux : ELEVE >= {SEUIL_ELEVE}, MOYEN >= {seuil}")
+    result = finalize(scored, version, args.date, seuil)
     result.write.mode("overwrite").insertInto("telecom.churn_predictions")
 
     stats = spark.sql(f"SELECT COUNT(*) AS clients, model_version FROM telecom.churn_predictions "
