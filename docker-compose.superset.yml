@@ -40,6 +40,7 @@ services:
     environment:
       SUPERSET_PORT: "8088"
       GUNICORN_TIMEOUT: "300"
+      SCARF_ANALYTICS: "false"                     # pas de télémétrie
     volumes:
       - ./config/superset/superset_config.py:/app/pythonpath/superset_config.py:ro
       - ./superset:/opt/telecombda/superset          # exports des dashboards (livrable L7)
