@@ -1,0 +1,59 @@
+# Visualisation (Sprint 4) : Spark Thrift Server (SQL sur le métastore Hive) + Apache Superset.
+# Chargé automatiquement par "docker compose ..." grâce à COMPOSE_FILE dans .env.
+#
+#   Superset  : http://localhost:8089   (admin / admin)
+#   Spark SQL : jdbc:hive2://localhost:10001   (UI Spark : http://localhost:4041)
+#
+# Pourquoi un Thrift Server Spark plutôt que HiveServer2 ? Avec Hive 2.3, chaque requête agrégée devient un job
+# MapReduce sur YARN (20 à 40 s). Spark SQL lit les mêmes tables (même métastore) en quelques secondes.
+services:
+  spark-thrift:
+    image: telecombda/spark:3.5.1
+    container_name: spark-thrift
+    hostname: spark-thrift
+    depends_on: [hive-metastore, namenode]
+    env_file: ./config/hadoop.env
+    environment:
+      SPARK_CONF_DIR: /opt/telecombda/config/spark
+      TELECOMBDA_BASE: hdfs://namenode:9000/data
+    volumes:
+      - ./:/opt/telecombda
+    command: >
+      spark-submit --class org.apache.spark.sql.hive.thriftserver.HiveThriftServer2
+      --master local[2] --driver-memory 1g
+      --conf spark.sql.shuffle.partitions=4
+      --conf spark.sql.session.timeZone=UTC
+      --conf spark.ui.port=4041
+      --hiveconf hive.server2.thrift.port=10001
+      --hiveconf hive.server2.thrift.bind.host=0.0.0.0
+      spark-internal
+    ports: ["10001:10001", "4041:4041"]
+    networks: [bigdata]
+    restart: unless-stopped
+
+  superset:
+    image: telecombda/superset:4.0.2
+    build: { context: ./docker/superset }
+    container_name: superset
+    hostname: superset
+    depends_on: [spark-thrift]
+    environment:
+      SUPERSET_PORT: "8088"
+      GUNICORN_TIMEOUT: "300"
+    volumes:
+      - ./config/superset/superset_config.py:/app/pythonpath/superset_config.py:ro
+      - ./superset:/opt/telecombda/superset          # exports des dashboards (livrable L7)
+      - superset_home:/app/superset_home
+    ports: ["8089:8088"]                            # 8088 est déjà pris par YARN
+    command: >
+      bash -c "superset db upgrade
+      && (superset fab create-admin --username admin --password admin --firstname Admin --lastname TelecomBDA
+      --email admin@telecombda.local || true)
+      && superset init
+      && superset set-database-uri -d 'TelecomBDA (Spark SQL)' -u 'hive://superset@spark-thrift:10001/telecom'
+      && exec /usr/bin/run-server.sh"
+    networks: [bigdata]
+    restart: unless-stopped
+
+volumes:
+  superset_home:
